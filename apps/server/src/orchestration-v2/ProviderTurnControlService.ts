@@ -2,15 +2,15 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { Quiescence } from "@t3tools/shared/Quiescence";
 import {
   MessageId,
-  type ModelSelection,
-  type NodeId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   ThreadId,
-  withMessageSenderNote,
-} from "@t3tools/contracts";
+  type NodeId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { withMessageSenderNote } from "@t3tools/contracts/orchestrationV2";
 import type * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -22,6 +22,7 @@ import * as Stream from "effect/Stream";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
+import { isLaunchCompletion, withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
@@ -55,7 +56,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerThreadId: ProviderThreadId;
     readonly providerTurnId: ProviderTurnId;
   }) => Effect.Effect<
-    void | ProviderAdapter.ProviderAdapterV2SubagentOutcome,
+    void | ProviderAdapter.ProviderAdapterSubagentOutcome,
     ProviderTurnControlError
   >;
   readonly steer: (input: {
@@ -76,7 +77,7 @@ export interface ProviderTurnControlServiceV2Shape {
     void,
     | ProjectionStore.ProjectionStoreV2Error
     | ProviderSessionManager.ProviderSessionManagerV2Error
-    | ProviderAdapter.ProviderAdapterV2Error
+    | ProviderAdapter.ProviderAdapterError
   >;
   /** Best effort: a provider thread that is no longer live picks the title up when its next turn starts. */
   readonly applyThreadTitle: (input: {
@@ -86,7 +87,7 @@ export interface ProviderTurnControlServiceV2Shape {
     void,
     | ProjectionStore.ProjectionStoreV2Error
     | ProviderSessionManager.ProviderSessionManagerV2Error
-    | ProviderAdapter.ProviderAdapterV2Error
+    | ProviderAdapter.ProviderAdapterError
   >;
   readonly interruptAndAwaitTerminal: (input: {
     readonly threadId: ThreadId;
@@ -117,6 +118,16 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+
+    /** The turn is over for a steer: it completed, or Stop interrupted it. */
+    const steerMissedTurn = Effect.fn("ProviderTurnControlService.steerMissedTurn")(function* (
+      threadId: ThreadId,
+      { run, providerTurn }: ProjectionStore.ProjectionProviderControlContext,
+    ) {
+      if (providerTurn?.status === "completed") return true;
+      if (providerTurn?.status !== "interrupted" || run === undefined) return false;
+      return yield* projections.hasRunInterruptRequest(threadId, run.id);
+    });
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -164,7 +175,7 @@ export const layer: Layer.Layer<
             threadId: input.threadId,
             operation: "steer",
             providerTurnId: input.providerTurnId,
-            turnCompleted: providerTurn.status === "completed",
+            turnCompleted: yield* steerMissedTurn(input.threadId, context),
             cause: "The provider turn ended before the steering message was delivered.",
           });
         }
@@ -421,8 +432,8 @@ export const layer: Layer.Layer<
           }
           const loaded = yield* load({ ...input, operation: "steer" });
           if (Option.isNone(loaded.session)) return;
-          const { message, run } = loaded.context;
-          if (message === undefined || run === undefined) {
+          const { message: storedMessage, run } = loaded.context;
+          if (storedMessage === undefined || run === undefined) {
             return yield* new ProviderTurnControlError({
               threadId: input.threadId,
               operation: "steer",
@@ -430,6 +441,7 @@ export const layer: Layer.Layer<
               cause: "The persisted steering message or target run is missing.",
             });
           }
+          const message = withMessageReferences(storedMessage, loaded.session.value, false);
           const appContext = yield* McpAppModelContext.forProvider(
             mcpAppModelContext,
             input.threadId,
@@ -444,6 +456,7 @@ export const layer: Layer.Layer<
                 ? {}
                 : { modelSelection: input.modelSelection }),
               ...(appContext.length === 0 ? {} : { appContext }),
+              ...(isLaunchCompletion(storedMessage) ? { requeuedIfUnread: true } : {}),
               message: {
                 messageId: message.id,
                 text: withMessageSenderNote(
@@ -456,6 +469,9 @@ export const layer: Layer.Layer<
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,
+                ...(message.delegatedCompletion === undefined
+                  ? {}
+                  : { delegatedCompletion: message.delegatedCompletion }),
                 ...(message.scheduledTaskId === undefined
                   ? {}
                   : { scheduledTaskId: message.scheduledTaskId }),
@@ -484,12 +500,11 @@ export const layer: Layer.Layer<
                     input.threadId,
                     input,
                   );
-                  const status = current.providerTurn?.status;
                   return yield* new ProviderTurnControlError({
                     threadId: input.threadId,
                     operation: "steer",
                     providerTurnId: input.providerTurnId,
-                    turnCompleted: status === "completed",
+                    turnCompleted: yield* steerMissedTurn(input.threadId, current),
                     cause,
                   });
                 }),

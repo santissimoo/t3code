@@ -1,18 +1,21 @@
-import { groupBy } from "effect/Array";
+import * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
-import type {
-  ModelSelection,
-  NodeId,
-  OrchestrationV2AppThread,
-  OrchestrationV2Subagent,
-  OrchestrationV2SubagentWorkflow,
-  OrchestrationV2TurnItem,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
-import { isOrchestrationV2WorkActive, isProviderNativeSubagentThread } from "@t3tools/contracts";
+import type { NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  type OrchestrationV2AppThread,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2SubagentWorkflow,
+  type OrchestrationV2TurnItem,
+  isOrchestrationV2WorkActive,
+  isProviderNativeSubagentThread,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  subagentChildKey,
+  type WorkflowAgentCounts,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { graphemeCutIndex } from "@t3tools/shared/String";
-import { mFallback, msg, plural, part } from "gt-i18n";
+import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 export type RuntimeSubagentStatus =
@@ -105,6 +108,50 @@ export function isLiveSubagentTurnItem(item: OrchestrationV2TurnItem): boolean {
   return item.type === "subagent" && isOrchestrationV2WorkActive(item.status);
 }
 
+/** The workflows whose agent counts differ, so timelines rebuild only from where those launched. */
+export function changedWorkflowAgents(
+  previous: WorkflowAgentCounts | undefined,
+  next: WorkflowAgentCounts | undefined,
+): ReadonlySet<string> {
+  const changed = new Set<string>();
+  if (previous === next) return changed;
+  for (const [id, count] of next ?? []) {
+    const before = previous?.get(id);
+    if (before?.live !== count.live || before.total !== count.total) changed.add(id);
+  }
+  for (const id of previous?.keys() ?? []) if (!next?.has(id)) changed.add(id);
+  return changed;
+}
+
+export function countLiveSubagentTurnItems(
+  items: Iterable<OrchestrationV2TurnItem>,
+  workflowAgents?: WorkflowAgentCounts,
+): number {
+  return countSubagentTurnItems(items, "live", workflowAgents);
+}
+
+/** Follow-ups to one child thread count once. A finished task must not hide a live follow-up. */
+export function countSubagentTurnItems(
+  items: Iterable<OrchestrationV2TurnItem>,
+  scope: "live" | "total",
+  workflowAgents?: WorkflowAgentCounts,
+): number {
+  let count = 0;
+  let childThreads: Set<string> | undefined;
+  for (const item of items) {
+    if (item.type !== "subagent") continue;
+    if (scope === "live" && !isOrchestrationV2WorkActive(item.status)) continue;
+    const key = subagentChildKey(item);
+    if (key !== null) {
+      childThreads ??= new Set<string>();
+      if (childThreads.has(key)) continue;
+      childThreads.add(key);
+    }
+    count += workflowAgents?.get(item.subagentId)?.[scope] ?? 1;
+  }
+  return count;
+}
+
 /** A child can finish after another prompt. Only join a wake to a known launching turn. */
 export function createSubagentWakeMatcher() {
   const tasks = new Map<NodeId, RunId>();
@@ -135,7 +182,12 @@ export function createSubagentWakeMatcher() {
   };
 }
 
-export function waitingOnSubagentsLabel(count: number, resolve: M = mFallback): string {
+/** A pull request or monitor update. It names no launching turn, so it continues the one above. */
+export function isMonitorWake(item: OrchestrationV2TurnItem | undefined): boolean {
+  return item?.type === "notification" && item.source.kind === "monitor";
+}
+
+export function waitingOnSubagentsLabel(count: number, resolve: M = mSource): string {
   return resolve(
     msg`${plural(
       { count },
@@ -173,7 +225,7 @@ function workflowUsage(source: {
 }
 
 /** Shown in place of a duration: a member whose answer a resumed run reused never ran in it. */
-export function workflowMemberCachedLabel(resolve: M = mFallback): string {
+export function workflowMemberCachedLabel(resolve: M = mSource): string {
   return resolve(
     msg({ context: "workflow agent whose answer was reused from an earlier run" })`Cached`,
   );
@@ -239,7 +291,7 @@ function workflowMembersToRuntime(
 export function promptTitle(prompt: string): string {
   if (prompt.length <= 80) return prompt;
   // The limit counts UTF-16 units, so find the last code point that fits.
-  const characters = Array.from(prompt);
+  const characters = Array.from(prompt.slice(0, 79));
   let end = 0;
   for (let units = 0; units + characters[end]!.length <= 77; end++) {
     units += characters[end]!.length;
@@ -322,12 +374,12 @@ export function projectedSubagentsToRuntime(
 
 export function deriveWorkflowGroups(
   agents: ReadonlyArray<RuntimeSubagent>,
-  resolve: M = mFallback,
+  resolve: M = mSource,
 ): ReadonlyArray<SubagentWorkflowGroup> {
   const workflows = agents
     .filter((agent) => agent.kind === "workflow")
     .sort((a, b) => a.firstSeenAt.localeCompare(b.firstSeenAt) || a.id.localeCompare(b.id));
-  const members = groupBy(
+  const members = Arr.groupBy(
     agents.filter((agent) => agent.kind !== "workflow" && agent.parentAgentId !== null),
     (agent) => agent.parentAgentId!,
   );
@@ -432,7 +484,7 @@ export function resolveWorkflowOpening(
     }>;
     readonly parentSubagents: ReadonlyArray<ProjectedSubagent> | null;
   },
-  resolve: M = mFallback,
+  resolve: M = mSource,
 ): WorkflowOpening | null {
   if (!isProviderNativeSubagentThread(input.thread)) return null;
   const first = input.messages.find((message) => message.role === "user");
@@ -482,7 +534,7 @@ const WORKFLOW_AGENT_COUNTS = {
 /** The opening block's heading: the workflow, what it does, and how its agents stand. */
 export function workflowOpeningHeadline(
   opening: WorkflowOpening,
-  resolve: M = mFallback,
+  resolve: M = mSource,
 ): {
   readonly title: string;
   readonly description: string | null;

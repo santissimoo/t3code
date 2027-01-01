@@ -1,11 +1,11 @@
-import * as Effect from "effect/Effect";
 import * as Electron from "electron";
 
-import * as DesktopAssets from "../app/DesktopAssets.ts";
-import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import type * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
-export const make = Effect.fn("AlternateDockIcon.make")(function* () {
-  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+export function createDockIcon(
+  environment: DesktopEnvironment.DesktopEnvironment["Service"],
+  original: string | undefined,
+) {
   const dock = Electron.app.dock;
   if (!dock || environment.platform !== "darwin") return () => undefined;
 
@@ -28,7 +28,7 @@ export const make = Effect.fn("AlternateDockIcon.make")(function* () {
     applied = appearance;
   };
 
-  const configure = (next: boolean) => {
+  return (next: boolean) => {
     if (enabled === next) return;
     enabled = next;
     if (enabled) {
@@ -37,12 +37,9 @@ export const make = Effect.fn("AlternateDockIcon.make")(function* () {
     } else {
       Electron.nativeTheme.removeListener("updated", update);
       if (!applied) return;
-      // An empty native image restores the macOS bundle or Finder override. Dev runs inside Electron.
-      const original = DesktopAssets.resolveSourceTreeIconPath(environment, "png");
+      // Empty restores the bundle or Finder override. Dev runs inside Electron.
       dock.setIcon(original ?? Electron.nativeImage.createEmpty());
       applied = undefined;
     }
   };
-  yield* Effect.addFinalizer(() => Effect.sync(() => configure(false)));
-  return configure;
-});
+}

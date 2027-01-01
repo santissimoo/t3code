@@ -1,10 +1,10 @@
 import type { InteractionUpdate } from "@cursor/sdk";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as AdapterContract from "@t3tools/provider-testing/adapterContract";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 
-import { makeCursorAdapterV2 } from "./adapter.ts";
+import { makeCursorAdapter } from "./adapter.ts";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import {
   CURSOR_PLATFORM_LAYER,
@@ -16,14 +16,14 @@ import {
 const makeTestCursorAdapter = Effect.fn("CursorContract.makeAdapter")(function* (
   options: FakeCursorRunnerOptions = {},
 ) {
-  const adapter = yield* makeCursorAdapterV2({
+  const adapter = yield* makeCursorAdapter({
     instanceId: ProviderInstanceId.make("cursor-contract"),
     environment: { CURSOR_API_KEY: "test-key" },
   }).pipe(Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, makeCursorRunner(options)));
   return { adapter };
 });
 
-AdapterContract.suite("CursorAdapterV2", {
+AdapterContract.suite("CursorAdapter", {
   driver: CursorAgentSdk.CURSOR_PROVIDER,
   defaultModel: "default",
   layer: CURSOR_PLATFORM_LAYER,
@@ -48,10 +48,28 @@ AdapterContract.suite("CursorAdapterV2", {
       });
       return { adapter, awaitTurnStarted: Deferred.await(started) };
     }),
-  runtimeRequest: {
-    unsupported:
-      "CursorAdapterV2 handles tool permissions via SDK workspace policy without interactive runtime requests",
-  },
+  runtimeRequest: () =>
+    makeTestCursorAdapter({
+      onSend: ({ input, agentId, runId }) =>
+        Effect.succeed({
+          runId,
+          agentId,
+          wait: (
+            input.onToolApproval?.({ kind: "delete", path: "/workspace/old.txt" }) ??
+            Effect.succeed(CursorAgentSdk.CURSOR_TOOL_APPROVAL_UNAVAILABLE)
+          ).pipe(
+            Effect.map((decision) =>
+              cursorRunResult(decision.kind === "approved" ? "finished" : "error", { id: runId }),
+            ),
+          ),
+          cancel: Effect.void,
+        }),
+    }).pipe(
+      Effect.map((fixture) => ({
+        ...fixture,
+        openOptions: { runtimeMode: "approval-required" as const },
+      })),
+    ),
   turnFailure: () =>
     makeTestCursorAdapter({
       onSend: ({ agentId, runId }) =>
@@ -70,11 +88,10 @@ AdapterContract.suite("CursorAdapterV2", {
   usageLimitFailure: () =>
     makeTestCursorAdapter({
       onSend: ({ agentId, runId }) => {
-        const rateLimitError = Object.assign(new Error("Rate limit exceeded"), {
-          name: "RateLimitError",
-          status: 429,
-          code: "RATE_LIMITED",
-        });
+        const rateLimitError = Object.assign(
+          new Error("Increase limits for faster responses You're out of usage."),
+          { name: "RateLimitError", code: "RATE_LIMITED" },
+        );
         return Effect.succeed({
           runId,
           agentId,

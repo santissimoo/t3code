@@ -74,7 +74,7 @@ const sourceTreeIconFileNames = {
   },
 } as const;
 
-export function resolveSourceTreeIconPath(
+function resolveSourceTreeIconPath(
   environment: DesktopEnvironment.DesktopEnvironment["Service"],
   ext: keyof DesktopIconPaths,
 ): string | undefined {
