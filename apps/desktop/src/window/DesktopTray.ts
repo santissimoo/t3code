@@ -1,3 +1,4 @@
+import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -12,6 +13,7 @@ import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import { createDockIcon } from "../electron/AlternateDockIcon.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { m, onLocaleChange } from "../i18n/messages.ts";
@@ -19,11 +21,13 @@ import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import { linuxTrayIconRegistered } from "./LinuxTrayHost.ts";
 
+type IconSettings = Pick<ClientSettings, "keepRunningInTray" | "nightSkyDockIcon">;
+
 export class DesktopTray extends Context.Service<
   DesktopTray,
   {
     readonly initialize: Effect.Effect<void>;
-    readonly configure: (enabled: boolean) => Effect.Effect<void>;
+    readonly configure: (settings: IconSettings) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopTray") {}
 
@@ -41,6 +45,11 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<never>();
   const runPromise = Effect.runPromiseWith(context);
   const configureMutex = yield* Semaphore.make(1);
+  const original =
+    environment.platform === "darwin" && !environment.isPackaged
+      ? Option.getOrUndefined((yield* assets.iconPaths).png)
+      : undefined;
+  const configureDockIcon = createDockIcon(environment, original);
   let tray: Electron.Tray | null = null;
 
   const activate = () => {
@@ -84,6 +93,7 @@ export const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
       unsubscribeLocaleChange();
+      configureDockIcon(false);
     }).pipe(Effect.andThen(Ref.set(state.closeToTray, false)), Effect.andThen(destroyTray)),
   );
 
@@ -162,25 +172,32 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  const applySettings = (settings: IconSettings) =>
+    environment.platform === "darwin"
+      ? Effect.sync(() => configureDockIcon(settings.nightSkyDockIcon))
+      : settings.keepRunningInTray
+        ? applyEnabled
+        : applyDisabled;
+
   return DesktopTray.of({
     initialize: clientSettings.get.pipe(
       Effect.flatMap((stored) =>
-        Option.isSome(stored) && stored.value.keepRunningInTray ? applyEnabled : Effect.void,
+        Option.isSome(stored) ? applySettings(stored.value) : Effect.void,
       ),
       // Covers the read too, so a toggle made meanwhile is applied after it, not overwritten.
       configureMutex.withPermits(1),
       Effect.catch((error) =>
-        logWarning("could not read client settings for the tray toggle", {
+        logWarning("could not read client settings for the Dock or tray", {
           message: error.message,
         }),
       ),
       Effect.withSpan("desktop.tray.initialize"),
     ),
-    configure: Effect.fn("desktop.tray.configure")(function* (enabled) {
+    configure: Effect.fn("desktop.tray.configure")(function* (settings) {
       yield* configureMutex
-        .withPermits(1)(enabled ? applyEnabled : applyDisabled)
+        .withPermits(1)(applySettings(settings))
         .pipe(
-          Effect.catchCause((cause) => logWarning("failed to update the system tray", { cause })),
+          Effect.catchCause((cause) => logWarning("failed to update the Dock or tray", { cause })),
         );
     }),
   });

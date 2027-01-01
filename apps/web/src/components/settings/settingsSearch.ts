@@ -389,6 +389,14 @@ const SETTINGS_ROWS = [
     targetId: "appearance",
   },
   {
+    id: "night-sky-dock-icon",
+    title: msg("Night sky Dock icon"),
+    to: "/settings/appearance",
+    searchTerms: [msg("appearance light dark system mode")],
+    desktopOnly: true,
+    macOnly: true,
+  },
+  {
     // Prefixed because the slider control already owns the `appearance-contrast` id.
     id: "setting-appearance-contrast",
     title: msg("Contrast"),
@@ -1983,6 +1991,7 @@ const SETTINGS_SUBSECTIONS = {
   "appearance-interface": {
     title: msg("Interface"),
     rows: [
+      "night-sky-dock-icon",
       "setting-appearance-contrast",
       "setting-glass-opacity",
       "shared-panel-width",

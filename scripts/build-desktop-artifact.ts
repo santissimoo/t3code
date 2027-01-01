@@ -3047,6 +3047,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     },
     files: [
       ...DESKTOP_FILE_EXCLUSIONS,
+      ...(platform === "mac" ? [] : ["!apps/desktop/prod-resources/dock/**/*"]),
       ...(platform === "mac"
         ? resolveMacFileExclusions(arch)
         : platform === "linux"
